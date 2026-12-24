@@ -42,6 +42,8 @@ type Interface interface {
 	FindBestVFIOVariant(*nvpci.NvidiaPCIDevice) (string, error)
 	BindToVFIODriver(*nvpci.NvidiaPCIDevice) error
 	UnbindFromDriver(*nvpci.NvidiaPCIDevice) error
+	RestoreToNVIDIADriver(*nvpci.NvidiaPCIDevice) error
+	VerifyDriverBinding(*nvpci.NvidiaPCIDevice, string) error
 }
 
 type nvpassthrough struct {
@@ -235,6 +237,76 @@ func (n *nvpassthrough) UnbindFromDriver(device *nvpci.NvidiaPCIDevice) error {
 	}
 
 	return nil
+}
+
+// VerifyDriverBinding checks the GPU and, for VFIO, every auxiliary function.
+// NVIDIA mode only requires the GPU to use nvidia; audio/USB use native drivers.
+func (n *nvpassthrough) VerifyDriverBinding(device *nvpci.NvidiaPCIDevice, driver string) error {
+	if driver == vfioPCIDriverName {
+		variant, err := n.FindBestVFIOVariant(device)
+		if err != nil {
+			return err
+		}
+		driver = strings.ReplaceAll(variant, "_", "-")
+	}
+	return verifyDriverBinding(device, driver)
+}
+
+func verifyDriverBinding(device *nvpci.NvidiaPCIDevice, driver string) error {
+	current, err := getDriver(device.Path)
+	if err != nil {
+		return err
+	}
+	if current != driver && current != strings.ReplaceAll(driver, "-", "_") {
+		return fmt.Errorf("device %s is bound to %q, expected %s", device.Address, current, driver)
+	}
+	auxDevices, err := getAuxDevices(filepath.Dir(device.Path), device)
+	if err != nil {
+		return err
+	}
+	for _, aux := range auxDevices {
+		if driver == "nvidia" {
+			if strings.Contains(aux.Driver, "vfio") {
+				return fmt.Errorf("auxiliary device %s is still bound to %s", aux.Address, aux.Driver)
+			}
+			continue
+		}
+		if aux.Driver != current {
+			return fmt.Errorf("auxiliary device %s is bound to %q, expected %s", aux.Address, aux.Driver, current)
+		}
+	}
+	return nil
+}
+
+// RestoreToNVIDIADriver restores the GPU to an already installed NVIDIA driver.
+// Reprobe auxiliary functions so audio/USB select their own native drivers.
+func (n *nvpassthrough) RestoreToNVIDIADriver(device *nvpci.NvidiaPCIDevice) error {
+	if _, err := os.Stat(filepath.Join(pciDriversRoot, "nvidia")); err != nil {
+		return fmt.Errorf("NVIDIA driver is not available: %w", err)
+	}
+	auxDevices, err := getAuxDevices(pciDevicesRoot, device)
+	if err != nil {
+		return err
+	}
+	for _, aux := range auxDevices {
+		if !strings.Contains(aux.Driver, "vfio") {
+			continue
+		}
+		if err := unbind(aux.Address); err != nil {
+			return err
+		}
+		// #nosec G306 -- this is a pre-existing, kernel-managed sysfs attribute.
+		if err := os.WriteFile(filepath.Join(pciRootDir, "drivers_probe"), []byte(aux.Address), 0o644); err != nil {
+			return fmt.Errorf("failed to reprobe auxiliary device %s: %w", aux.Address, err)
+		}
+	}
+	if device.Driver == "nvidia" {
+		return nil
+	}
+	if err := unbind(device.Address); err != nil {
+		return err
+	}
+	return bind(device.Address, "nvidia")
 }
 
 func bind(device string, driver string) error {

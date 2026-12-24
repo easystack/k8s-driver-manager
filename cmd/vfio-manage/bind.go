@@ -19,6 +19,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/NVIDIA/go-nvlib/pkg/nvpci"
@@ -136,14 +137,16 @@ func (m bindCommand) bindAll() error {
 		devices = append(devices, nvswitches...)
 	}
 
+	var bindErrors []error
 	for _, dev := range devices {
 		m.logger.Infof("Binding device %s", dev.Address)
 		if err := m.nvpassthrough.BindToVFIODriver(dev); err != nil {
 			m.logger.Warnf("Failed to bind device %s: %v", dev.Address, err)
+			bindErrors = append(bindErrors, fmt.Errorf("failed to bind device %s: %w", dev.Address, err))
 		}
 	}
 
-	return nil
+	return errors.Join(bindErrors...)
 }
 
 func (m bindCommand) bindDevice() error {

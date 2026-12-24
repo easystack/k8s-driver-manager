@@ -42,6 +42,8 @@ func main() {
 	app.Commands = []*cli.Command{
 		newBindCommand(logger),
 		newUnbindCommand(logger),
+		newDriverCommand(logger, false),
+		newDriverCommand(logger, true),
 	}
 	if err := app.Run(os.Args); err != nil {
 		logger.Fatal(err)

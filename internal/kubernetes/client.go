@@ -20,7 +20,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 	"strings"
 	"time"
 
@@ -36,7 +35,6 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/clientcmd"
 	"k8s.io/client-go/util/retry"
-	cmdutil "k8s.io/kubectl/pkg/cmd/util"
 	"k8s.io/kubectl/pkg/drain"
 )
 
@@ -266,84 +264,53 @@ func (c *Client) DrainNode(nodeName string, drainOpts DrainOptions) error {
 	return drain.RunNodeDrain(drainHelper, nodeName)
 }
 
-// DeleteOrEvictPods deletes or evicts the pods on the api server given a Node Name and set of drain option parameters
-func (c *Client) DeleteOrEvictPods(nodeName string, drainOpts DrainOptions) error {
-	c.log.Infof("Draining node %s of any GPU pods", nodeName)
-
-	customDrainFilter := func(pod corev1.Pod) drain.PodDeleteStatus {
-		usesGPU, err := c.podUsesGPU(pod)
+// WaitForGPUPodsTermination waits for workloads to release their GPUs without
+// deleting or evicting them. Workload lifecycle is owned by the external controller.
+func (c *Client) WaitForGPUPodsTermination(nodeName string) error {
+	return wait.PollUntilContextCancel(c.ctx, 10*time.Second, true, func(ctx context.Context) (bool, error) {
+		pods, err := c.clientset.CoreV1().Pods(corev1.NamespaceAll).List(ctx, metav1.ListOptions{
+			FieldSelector: fields.OneTermEqualSelector("spec.nodeName", nodeName).String(),
+		})
 		if err != nil {
-			return drain.MakePodDeleteStatusWithError(err.Error())
+			return false, fmt.Errorf("failed to list GPU pods: %w", err)
 		}
-		if !usesGPU {
-			return drain.MakePodDeleteStatusSkip()
+		remaining := 0
+		for _, pod := range pods.Items {
+			// The kubelet has already released resources for terminal pods.
+			if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+				continue
+			}
+			usesGPU, err := c.podUsesGPU(pod)
+			if err != nil {
+				return false, err
+			}
+			if usesGPU {
+				c.log.Infof("Waiting for GPU pod %s/%s to terminate", pod.Namespace, pod.Name)
+				remaining++
+			}
 		}
-		return drain.MakePodDeleteStatusOkay()
-	}
+		return remaining == 0, nil
+	})
+}
 
-	drainHelper := drain.Helper{
-		Ctx:                 c.ctx,
-		Client:              c.clientset,
-		Out:                 os.Stdout,
-		ErrOut:              os.Stderr,
-		ChunkSize:           cmdutil.DefaultChunkSize,
-		GracePeriodSeconds:  -1,
-		IgnoreAllDaemonSets: true,
-		DeleteEmptyDirData:  drainOpts.DeleteEmptyDirData,
-		Force:               drainOpts.Force,
-		Timeout:             drainOpts.Timeout,
-		AdditionalFilters:   []drain.PodFilter{customDrainFilter},
-	}
-
-	c.log.Infof("Identifying GPU pods to delete")
-
-	// List all pods
-	podList, err := c.clientset.CoreV1().Pods(corev1.NamespaceAll).List(
-		c.ctx,
-		metav1.ListOptions{FieldSelector: "spec.nodeName=" + nodeName},
-	)
-	if err != nil {
-		return fmt.Errorf("failed to list pods: %v", err)
-	}
-
-	// Get number of GPU pods on the node which require deletion
-	numPodsToDelete := 0
-	for _, pod := range podList.Items {
-		usesGPU, err := c.podUsesGPU(pod)
+// WaitForRunningPod waits for a dependency on this node before reading workload configuration.
+func (c *Client) WaitForRunningPod(selectorMap map[string]string, namespace, nodeName string) error {
+	return wait.PollUntilContextCancel(c.ctx, 10*time.Second, true, func(ctx context.Context) (bool, error) {
+		pods, err := c.clientset.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{
+			LabelSelector: labels.SelectorFromSet(selectorMap).String(),
+			FieldSelector: fields.OneTermEqualSelector("spec.nodeName", nodeName).String(),
+		})
 		if err != nil {
-			return fmt.Errorf("failed to check GPU usage for pod %s/%s: %w", pod.Namespace, pod.Name, err)
+			return false, err
 		}
-		if usesGPU {
-			numPodsToDelete += 1
+		for _, pod := range pods.Items {
+			if pod.DeletionTimestamp == nil && pod.Status.Phase == corev1.PodRunning {
+				return true, nil
+			}
 		}
-	}
-
-	if numPodsToDelete == 0 {
-		c.log.Infof("No GPU pods to delete. Exiting.")
-		return nil
-	}
-
-	podDeleteList, errs := drainHelper.GetPodsForDeletion(nodeName)
-	numPodsCanDelete := len(podDeleteList.Pods())
-	if numPodsCanDelete != numPodsToDelete {
-		c.log.Error("Cannot delete all GPU pods")
-		for _, err := range errs {
-			c.log.Errorf("error reported by drain helper: %v", err)
-		}
-		return fmt.Errorf("failed to delete all GPU pods")
-	}
-
-	for _, p := range podDeleteList.Pods() {
-		c.log.Infof("GPU pod - %s/%s", p.Namespace, p.Name)
-	}
-
-	c.log.Info("Deleting GPU pods...")
-	err = drainHelper.DeleteOrEvictPods(podDeleteList.Pods())
-	if err != nil {
-		return fmt.Errorf("failed to delete all GPU pods: %w", err)
-	}
-
-	return nil
+		c.log.Infof("Waiting for dependency %v on node %s", selectorMap, nodeName)
+		return false, nil
+	})
 }
 
 // podUsesGPU reports whether a pod uses NVIDIA GPU resources, either via

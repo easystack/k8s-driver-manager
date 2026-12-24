@@ -204,3 +204,29 @@ func TestGetAuxDevicesReportsCurrentDriver(t *testing.T) {
 		"0000:16:00.3": "",
 	}, got)
 }
+
+func TestVerifyDriverBindingIncludesAuxiliaryFunctions(t *testing.T) {
+	for _, test := range []struct {
+		name, gpuDriver, auxDriver, target string
+		wantError                          bool
+	}{
+		{"all VFIO", "vfio-pci", "vfio-pci", "vfio-pci", false},
+		{"partial VFIO", "vfio-pci", "snd_hda_intel", "vfio-pci", true},
+		{"NVIDIA native audio", "nvidia", "snd_hda_intel", "nvidia", false},
+		{"partial restore", "nvidia", "vfio-pci", "nvidia", true},
+		{"GPU still VFIO", "vfio-pci", "snd_hda_intel", "nvidia", true},
+		{"unbound GPU", "", "", "nvidia", true},
+		{"vendor VFIO", "nvidia-vfio-pci", "nvidia-vfio-pci", "nvidia-vfio-pci", false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			root := newFakePCITree(t, []pciFunc{{"0000:01:00.0", "0x10de", test.gpuDriver}, {"0000:01:00.1", "0x10de", test.auxDriver}}, "", nil)
+			device := &nvpci.NvidiaPCIDevice{Address: "0000:01:00.0", Path: filepath.Join(root, "0000:01:00.0"), Class: nvpci.PCIVgaControllerClass}
+			err := verifyDriverBinding(device, test.target)
+			if test.wantError {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}

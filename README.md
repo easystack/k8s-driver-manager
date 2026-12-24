@@ -10,6 +10,25 @@ The NVIDIA Driver Manager is a Kubernetes component which assist in seamless upg
 
 These steps allows new versions can be easily installed in the Kubernetes cluster.
 
+## EasyStack workload switching
+
+GPU workload draining waits for the external workload controller to terminate GPU pods;
+it does not delete or evict them. Both device-plugin resources and NVIDIA DRA claims
+are checked. The DRA kubelet-plugin remains available until claim holders have exited.
+
+With `NODE_NAME` and `OPERATOR_NAMESPACE` configured, run `driver-manager switch_driver`
+to bind GPUs to VFIO when `nvidia.com/gpu.workload.config=vm-passthrough`.
+This waits for `component=accelerator-feature-discovery` on the node, pauses GPU
+operands (including `synapse.ecns.easystack.io/gpu.deploy.config-daemon`), waits for
+GPU workloads, and then binds the GPUs and their auxiliary PCI functions.
+An explicit `driver-manager switch_driver --restore` (or `-r`) restores GPUs to an
+already installed NVIDIA driver and reprobes auxiliary functions for their native
+drivers. Containerized driver installation continues to use `uninstall_driver`.
+
+`vfio-manage` also supports `restore --all` and `verify --all --driver nvidia`
+(or `--driver vfio-pci`). Use `--device-id <PCI address>` instead of `--all` to
+select one GPU. Existing VFIO variant selection and NVSwitch options are retained.
+
 ## Contributions
 [Read the document on contributions](CONTRIBUTING.md). 
 You can contribute by opening a [pull request](https://help.github.com/en/articles/about-pull-requests).
