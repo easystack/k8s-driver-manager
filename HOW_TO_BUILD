@@ -1,0 +1,4 @@
+REGISTRY=${registry} VERSION=$(git branch --show-current) make build-distroless -f deployments/container/Makefile
+
+Go is selected from deployments/devel/Dockerfile by scripts/golang-version.sh; keep the current toolchain instead of downgrading to the v0.8.1-es build version.
+The distroless image ships the Go driver-manager and vfio-manage binaries and does not require kubectl.

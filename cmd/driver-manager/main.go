@@ -54,6 +54,9 @@ const (
 
 	nvidiaDomainPrefix = "nvidia.com"
 
+	configDaemonDeployLabel = "synapse.ecns.easystack.io/gpu.deploy.config-daemon"
+	gpuWorkloadConfigLabel  = nvidiaDomainPrefix + "/gpu.workload.config"
+
 	nvidiaDriverDeployLabel              = nvidiaDomainPrefix + "/" + "gpu.deploy.driver"
 	nvidiaOperatorValidatorDeployLabel   = nvidiaDomainPrefix + "/" + "gpu.deploy.operator-validator"
 	nvidiaContainerToolkitDeployLabel    = nvidiaDomainPrefix + "/" + "gpu.deploy.container-toolkit"
@@ -103,6 +106,7 @@ type componentState struct {
 	sandboxValidatorDeployed    string
 	sandboxPluginDeployed       string
 	vgpuDeviceManagerDeployed   string
+	configDaemonDeployed        string
 	draDriverDeployed           string
 	draValidatorDeployed        string
 	draDCGMDeployed             string
@@ -243,6 +247,18 @@ func main() {
 					return fmt.Errorf("failed to create driver manager: %w", err)
 				}
 				return dm.uninstallDriver()
+			},
+		},
+		{
+			Name:  "switch_driver",
+			Usage: "Switch GPUs to VFIO or restore the NVIDIA driver",
+			Flags: []cli.Flag{&cli.BoolFlag{Name: "restore", Aliases: []string{"r"}}},
+			Action: func(c *cli.Context) error {
+				dm, err := newDriverManager(c.Context, cfg, components, log)
+				if err != nil {
+					return fmt.Errorf("failed to create driver manager: %w", err)
+				}
+				return dm.switchDriver(c.Bool("restore"))
 			},
 		},
 		{
@@ -576,6 +592,7 @@ func (dm *DriverManager) fetchCurrentLabels() error {
 		nvidiaSandboxValidatorDeployLabel,
 		nvidiaSandboxDevicePluginDeployLabel,
 		nvidiaVGPUDeviceManagerDeployLabel,
+		configDaemonDeployLabel,
 		nvidiaGPUClientDeployLabel,
 		nvidiaDRADriverDeployLabel,
 		nvidiaDRAValidatorDeployLabel,
@@ -629,6 +646,8 @@ func (dm *DriverManager) setComponentState(label, value string) {
 		dm.components.sandboxValidatorDeployed = value
 	case nvidiaSandboxDevicePluginDeployLabel:
 		dm.components.sandboxPluginDeployed = value
+	case configDaemonDeployLabel:
+		dm.components.configDaemonDeployed = value
 	case nvidiaVGPUDeviceManagerDeployLabel:
 		dm.components.vgpuDeviceManagerDeployed = value
 	case nvidiaGPUClientDeployLabel:
@@ -675,6 +694,10 @@ func (dm *DriverManager) evictAllGPUOperatorComponents() error {
 		nvidiaDRAValidatorDeployLabel:        dm.maybeSetPaused(dm.components.draValidatorDeployed),
 		nvidiaDRADCGMDeployLabel:             dm.maybeSetPaused(dm.components.draDCGMDeployed),
 		nvidiaDRADCGMExporterDeployLabel:     dm.maybeSetPaused(dm.components.draDCGMExporterDeployed),
+	}
+
+	if dm.components.configDaemonDeployed != "" {
+		operandLabels[configDaemonDeployLabel] = dm.maybeSetPaused(dm.components.configDaemonDeployed)
 	}
 
 	if dm.components.migManagerDeployed != "" {
@@ -817,6 +840,12 @@ func (dm *DriverManager) waitForPodsToTerminate() error {
 		if err := dm.kubeClient.WaitForPodTermination(selectorMap, namespace, nodeName, defaultGracePeriod); err != nil {
 			dm.log.Errorf("Failed to wait for vgpu-device-manager to shutdown: %v", err)
 			return err
+		}
+	}
+
+	if dm.components.configDaemonDeployed != "" {
+		if err := dm.kubeClient.WaitForPodTermination(map[string]string{"component": "gpu-config-daemon"}, namespace, nodeName, defaultGracePeriod); err != nil {
+			return fmt.Errorf("failed to wait for gpu-config-daemon to shutdown: %w", err)
 		}
 	}
 
@@ -1059,6 +1088,10 @@ func (dm *DriverManager) rescheduleGPUOperatorComponents() error {
 		nvidiaDRADCGMExporterDeployLabel:     dm.maybeSetTrue(dm.components.draDCGMExporterDeployed),
 	}
 
+	if dm.components.configDaemonDeployed != "" {
+		operandLabels[configDaemonDeployLabel] = dm.maybeSetTrue(dm.components.configDaemonDeployed)
+	}
+
 	if dm.components.migManagerDeployed != "" {
 		operandLabels[nvidiaMIGManagerDeployLabel] = dm.maybeSetTrue(dm.components.migManagerDeployed)
 	}
@@ -1108,15 +1141,8 @@ func (dm *DriverManager) isGPUPodEvictionEnabled() bool {
 }
 
 func (dm *DriverManager) nvDrainNode() error {
-	dm.log.Infof("Draining node %s of any GPU pods...", dm.config.nodeName)
-	drainOpts := kube.DrainOptions{
-		Force:              dm.config.drainUseForce,
-		DeleteEmptyDirData: dm.config.drainDeleteEmptyDirData,
-		Timeout:            dm.config.drainTimeout,
-		PodSelector:        dm.config.drainPodSelectorLabel,
-	}
-
-	return dm.kubeClient.DeleteOrEvictPods(dm.config.nodeName, drainOpts)
+	dm.log.Infof("Waiting for GPU workloads on node %s to terminate", dm.config.nodeName)
+	return dm.kubeClient.WaitForGPUPodsTermination(dm.config.nodeName)
 }
 
 func (dm *DriverManager) isDriverAutoUpgradePolicyEnabled() bool {
